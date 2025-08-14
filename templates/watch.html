@@ -1,0 +1,43 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Live Translation Viewer</title>
+	<link rel="stylesheet" type="text/css" href="/css/watch_u.css">  <style>
+	  body {
+		transition: background-color 0.3s, color 0.3s;
+	  }
+
+	  /* 라이트 모드 기본 
+	  body {
+		background-color: #f1f4ff;
+		color: black;
+	  }*/
+
+	  /* 다크 모드 자동 감지 
+	  @media (prefers-color-scheme: dark) {
+		body {
+		  background-color: #222;
+		  color: #e0e0e0;
+		}
+	  }*/
+	  body {
+		  background-color: #222;
+		  color: #fff;
+		}
+	  </style>
+</head>
+<body>
+    <div class="grid-container" id="grid-container">
+        <div class="panel" id="panel-original" data-lang="original"><h3>음성 인식 내용</h3><div class="output-div"></div></div>
+        <div class="panel" id="panel-trans-1" data-lang=""><h3>번역 1</h3><div class="output-div"></div></div>
+        <div class="panel" id="panel-trans-2" data-lang=""><h3>번역 2</h3><div class="output-div"></div></div>
+        <div class="panel" id="panel-trans-3" data-lang=""><h3>번역 3</h3><div class="output-div"></div></div>
+    </div>
+    <button id="fullscreen-btn" title="전체화면">⛶</button>
+
+    <!-- 외부 JavaScript 파일 로드 -->
+    <script src="/js/watch.js"></script>
+</body>
+</html>
