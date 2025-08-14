@@ -90,3 +90,47 @@ async def pcm_processing_task(stream_id: str, pcm_queue: asyncio.Queue, text_que
                 elif is_speech: is_speaking, silence_frames_count = True, 0; speech_buffer.extend(frame)
     except asyncio.CancelledError: logging.info(f"[{stream_id}] PCM 처리 태스크 취소됨.")
     except Exception as e: logging.error(f"[{stream_id}] PCM 처리 태스크에서 치명적 오류 발생:", exc_info=True)
+
+async def pcm_chunk_processing_task(stream_id: str, pcm_queue: asyncio.Queue, text_queue: asyncio.Queue, text_buffer_ref: Dict, whisper_model, whisper_options: Dict, options_lock: asyncio.Lock):
+    """ VAD 없이 고정된 크기의 오디오 청크로 Whisper를 호출하는 태스크 """
+    logging.info(f"[{stream_id}] 고정 청크 처리 태스크 시작됨.")
+    
+    # 3초 분량의 오디오 청크 크기 (16000Hz * 16bit * 3s)
+    CHUNK_SIZE_BYTES = SAMPLE_RATE * 2 * 3 
+    pcm_buffer = bytearray()
+
+    try:
+        while True:
+            # 큐에서 데이터를 가져와 버퍼에 추가
+            pcm_chunk = await pcm_queue.get()
+            pcm_buffer.extend(pcm_chunk)
+
+            # 버퍼가 청크 크기 이상이 되면 처리
+            while len(pcm_buffer) >= CHUNK_SIZE_BYTES:
+                # 처리할 오디오 청크를 잘라냄
+                current_chunk_bytes = pcm_buffer[:CHUNK_SIZE_BYTES]
+                pcm_buffer = pcm_buffer[CHUNK_SIZE_BYTES:] # 버퍼에서 처리한 부분 제거
+
+                # 바이트를 numpy 배열로 변환
+                audio_np = np.frombuffer(current_chunk_bytes, dtype=np.int16).copy()
+
+                # 최신 Whisper 파라미터 가져오기
+                async with options_lock:
+                    current_transcribe_options = whisper_options.copy()
+                
+                logging.debug(f"[{stream_id}] {len(audio_np)/SAMPLE_RATE:.2f}초 분량의 오디오 청크를 전사합니다.")
+                
+                # Whisper 모델로 전사 수행
+                original = await whisper_model.transcribe(
+                    audio_np,
+                    previous_text=text_buffer_ref['buffer'], # 이전 문맥 제공
+                    options=current_transcribe_options
+                )
+
+                if original:
+                    await text_queue.put(original)
+
+    except asyncio.CancelledError:
+        logging.info(f"[{stream_id}] 고정 청크 처리 태스크 취소됨.")
+    except Exception as e:
+        logging.error(f"[{stream_id}] 고정 청크 처리 태스크에서 오류 발생:", exc_info=True) 

@@ -10,7 +10,7 @@ from collections import deque
 from fastapi import WebSocket, WebSocketDisconnect
 
 from models import WhisperModel, TRANSLATORS
-from audio_processing import create_ffmpeg_process, pcm_processing_task
+from audio_processing import create_ffmpeg_process, pcm_chunk_processing_task  #pcm_processing_task
 from config import (
     CONNECTING_WORDS, CONNECTING_ENDINGS, TRANSLATION_TIMEOUT_S, 
     MIN_LENGTH_FOR_TIMEOUT_TRANSLATION, SILENCE_THRESHOLD_S, TRANSLATION_ENGINE
@@ -118,7 +118,7 @@ class StreamSession:
         # [중요 수정] pcm_processing_task에 self.whisper_options 딕셔너리 자체를 전달
         # 이렇게 하면 pcm_processing_task 내부에서 항상 최신 값을 참조할 수 있습니다.
         tasks = [
-            pcm_processing_task(self.stream_id, self.pcm_queue, text_queue, text_buffer_ref, whisper_model, self.silence_threshold, self.whisper_options, self.options_lock),
+            pcm_chunk_processing_task(self.stream_id, self.pcm_queue, text_queue, text_buffer_ref, whisper_model, self.whisper_options, self.options_lock),
             self._text_processing_task(text_queue, text_buffer_ref),
             self._read_stdout(self.proc, self.pcm_queue),
             self._read_stderr(self.proc)
