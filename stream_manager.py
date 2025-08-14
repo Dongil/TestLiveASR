@@ -10,10 +10,9 @@ from collections import deque
 from fastapi import WebSocket, WebSocketDisconnect
 
 from models import WhisperModel, TRANSLATORS
-from audio_processing import create_ffmpeg_process, pcm_chunk_processing_task  #pcm_processing_task
+from audio_processing import create_ffmpeg_process, pcm_chunk_processing_direct_output_task
 from config import (
-    CONNECTING_WORDS, CONNECTING_ENDINGS, TRANSLATION_TIMEOUT_S, 
-    MIN_LENGTH_FOR_TIMEOUT_TRANSLATION, SILENCE_THRESHOLD_S, TRANSLATION_ENGINE
+    SILENCE_THRESHOLD_S, TRANSLATION_ENGINE
 )
 
 class StreamSession:
@@ -110,16 +109,19 @@ class StreamSession:
                 self.proc.stdin.close()
             await self.proc.wait()
         
-        self.pcm_queue = asyncio.Queue(); 
-        text_queue = asyncio.Queue(); 
-        text_buffer_ref = {'buffer': ""}
+        self.pcm_queue = asyncio.Queue();  
         self.proc = await create_ffmpeg_process(self.stream_id)
 
-        # [중요 수정] pcm_processing_task에 self.whisper_options 딕셔너리 자체를 전달
-        # 이렇게 하면 pcm_processing_task 내부에서 항상 최신 값을 참조할 수 있습니다.
         tasks = [
-            pcm_chunk_processing_task(self.stream_id, self.pcm_queue, text_queue, text_buffer_ref, whisper_model, self.whisper_options, self.options_lock),
-            self._text_processing_task(text_queue, text_buffer_ref),
+            pcm_chunk_processing_direct_output_task(
+                self.stream_id, 
+                self.pcm_queue, 
+                self,
+                whisper_model,
+                TRANSLATORS, 
+                self.whisper_options,
+                self.options_lock
+            ),
             self._read_stdout(self.proc, self.pcm_queue),
             self._read_stderr(self.proc)
         ]
@@ -213,101 +215,6 @@ class StreamSession:
         self.controller = None
         self.manager.remove_session_if_empty(self.stream_id)
         logging.info(f"[{self.stream_id}] 세션 정리 완료.")
-
-    async def _text_processing_task(self, text_queue: asyncio.Queue, text_buffer_ref: Dict):
-        logging.info(f"[{self.stream_id}] 텍스트 처리 태스크 시작됨.")
-        try:
-            loop = asyncio.get_event_loop()
-            text_buffer = ""
-            last_text_received_time = None
-            
-            async def trigger_translation_if_needed(force_reason: str = ""):
-                nonlocal text_buffer, last_text_received_time
-                async with self.lock:
-                    current_buffer = text_buffer.strip()
-                    if not current_buffer: 
-                        return
-                    should_translate = False
-                    last_word = current_buffer.split()[-1] if current_buffer else ""
-                    is_semantically_incomplete = any(last_word.endswith(e) for e in CONNECTING_ENDINGS) or last_word in CONNECTING_WORDS
-                    if force_reason == 'punctuation':
-                        should_translate = True
-                    elif not force_reason:
-                        current_time = loop.time()
-                        is_timeout = last_text_received_time and (current_time - last_text_received_time > TRANSLATION_TIMEOUT_S)
-                        is_long_enough = len(current_buffer) >= MIN_LENGTH_FOR_TIMEOUT_TRANSLATION
-                        if is_timeout and is_long_enough and not is_semantically_incomplete:
-                            should_translate = True
-                    
-                    if should_translate:
-                        final_original_text = text_buffer.strip()
-                        text_buffer = ""
-                        text_buffer_ref['buffer'] = ""
-                        last_text_received_time = None
-                        result_id = str(time.time())
-                        log_reason = f"(강제: {force_reason})" if force_reason else "(타임아웃)"
-                        logging.info(f"[{self.stream_id}] 번역 시작 {log_reason}: '{final_original_text}'")
-                        final_payload = {'type': 'final_result', 'original': final_original_text, 'id': result_id}
-                        if self.controller:
-                            await self.controller.send_json(final_payload)
-                        await self.broadcast_to_viewers_and_cache(final_payload)
-                        
-                         # --- [핵심 수정] 번역기 선택 로직 ---
-                        active_languages = self.config_data.get('languages', [])
-                        # 1. 세션에 설정된 엔진 이름으로 사용 가능한 번역기 인스턴스를 가져옴
-                        translator = TRANSLATORS.get(self.translation_engine)
-
-                        # 2. 번역할 언어가 있고, 선택된 번역기가 사용 가능한 상태일 때만 번역 수행
-                        if active_languages and translator:
-                            logging.info(f"[{self.stream_id}] '{self.translation_engine}' 엔진으로 번역을 수행합니다.")
-                            translations_dict = {}
-                            translation_tasks = []
-                            for lang in active_languages:
-                                async def translate_and_store(l):
-                                    # 3. 가져온 translator 인스턴스의 translate 메서드 호출
-                                    translations_dict[l] = await translator.translate(final_original_text, l)
-                                translation_tasks.append(translate_and_store(lang))
-                            await asyncio.gather(*translation_tasks)
-
-                            for lang_code, translated_text in translations_dict.items():
-                                trans_payload = {'type': 'translation_result', 'original_id': result_id, 'lang': lang_code, 'text': translated_text}
-                                if self.controller:
-                                    await self.controller.send_json(trans_payload)
-                                await self.broadcast_to_viewers_and_cache(trans_payload)
-                        elif active_languages:
-                            logging.warning(f"[{self.stream_id}] '{self.translation_engine}' 번역기가 선택되었으나, 서버에서 사용할 수 없습니다. (API 키 확인 필요)")
-            
-            async def text_consumer():
-                nonlocal text_buffer, last_text_received_time
-                while True:
-                    transcribed_text = await text_queue.get()
-                    logging.debug(f"[{self.stream_id}] 텍스트 큐에서 수신: '{transcribed_text}'")
-                    if text_buffer.strip() and transcribed_text:
-                        text_buffer += " "
-                    text_buffer += transcribed_text
-                    text_buffer_ref['buffer'] = text_buffer.strip()
-                    last_text_received_time = loop.time()
-                    interim_payload = {'type': 'interim_result', 'text': text_buffer.strip()}
-                    if self.controller:
-                        await self.controller.send_json(interim_payload)
-                    await self.broadcast_to_viewers_and_cache(interim_payload)
-                    cleaned_text = text_buffer.strip()
-                    if cleaned_text.endswith(('습니다.', '니다.', '까요?', '이죠?', '데요!', '하죠.', '시오.')):
-                        await asyncio.sleep(0.3)
-                        if last_text_received_time and (loop.time() - last_text_received_time >= 0.3):
-                            await trigger_translation_if_needed(force_reason='punctuation')
-            
-            async def timeout_watcher():
-                while True:
-                    await asyncio.sleep(0.5)
-                    await trigger_translation_if_needed()
-            
-            await asyncio.gather(text_consumer(), timeout_watcher())
-
-        except asyncio.CancelledError:
-            logging.info(f"[{self.stream_id}] 텍스트 처리 태스크 취소됨.")
-        except Exception as e:
-            logging.error(f"[{self.stream_id}] 텍스트 처리 태스크에서 오류 발생:", exc_info=True)
 
     async def _read_stdout(self, proc, pcm_queue):
         logging.info(f"[{self.stream_id}] FFmpeg stdout 읽기 태스크 시작됨.")
