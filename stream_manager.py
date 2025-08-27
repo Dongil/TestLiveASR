@@ -10,7 +10,7 @@ from collections import deque
 from fastapi import WebSocket, WebSocketDisconnect
 
 from models import WhisperModel, TRANSLATORS
-from audio_processing import create_ffmpeg_process, pcm_chunk_processing_direct_output_task
+from audio_processing import create_ffmpeg_process, pcm_silero_vad_processing_task
 from config import (
     SILENCE_THRESHOLD_S, TRANSLATION_ENGINE
 )
@@ -22,12 +22,12 @@ class StreamSession:
         self.controller: Optional[WebSocket] = None
         self.viewers: List[WebSocket] = []; 
         self.background_tasks: List[asyncio.Task] = []
-         # [수정] 세션별 설정값 저장 변수 추가 및 기본값으로 초기화
+        # [수정] 세션별 설정값 저장 변수 추가 및 기본값으로 초기화
         self.silence_threshold = SILENCE_THRESHOLD_S
         self.translation_engine = TRANSLATION_ENGINE
         
         # [추가] Whisper 파라미터 저장을 위한 딕셔너리
-        self.whisper_options: Dict = {}
+        self.all_options: Dict = {}
         self.options_lock = asyncio.Lock()  # 옵션 딕셔너리 접근을 위한 잠금
 
         # [수정] 누락된 self.lock 추가
@@ -47,11 +47,11 @@ class StreamSession:
             if os.path.exists(options_path):
                 try:
                     with open(options_path, 'r', encoding='utf-8') as f:
-                        self.whisper_options = json.load(f)
+                        self.all_options = json.load(f)
                     logging.info(f"[{self.stream_id}] 저장된 파라미터를 로드했습니다: {options_path}")
                 except (json.JSONDecodeError, IOError) as e:
                     logging.error(f"[{self.stream_id}] 파라미터 파일 로드 실패: {e}, 기본값을 사용합니다.")
-                    self.whisper_options = {}
+                    self.all_options = {}
             else:
                 logging.info(f"[{self.stream_id}] 저장된 파라미터 파일이 없습니다. 기본값을 사용합니다.")
 
@@ -65,7 +65,7 @@ class StreamSession:
                 # async with aiofiles.open(options_path, 'w', encoding='utf-8') as f:
                 #     await f.write(json.dumps(self.whisper_options, ensure_ascii=False, indent=2))
                 with open(options_path, 'w', encoding='utf-8') as f:
-                    json.dump(self.whisper_options, f, ensure_ascii=False, indent=2)
+                    json.dump(self.all_options, f, ensure_ascii=False, indent=2)
                 logging.info(f"[{self.stream_id}] 파라미터를 파일에 저장했습니다: {options_path}")
             except IOError as e:
                 logging.error(f"[{self.stream_id}] 파라미터 파일 저장 실패: {e}")
@@ -113,13 +113,13 @@ class StreamSession:
         self.proc = await create_ffmpeg_process(self.stream_id)
 
         tasks = [
-            pcm_chunk_processing_direct_output_task(
+            pcm_silero_vad_processing_task(
                 self.stream_id, 
                 self.pcm_queue, 
                 self,
                 whisper_model,
                 TRANSLATORS, 
-                self.whisper_options,
+                self.all_options,
                 self.options_lock
             ),
             self._read_stdout(self.proc, self.pcm_queue),
@@ -136,17 +136,27 @@ class StreamSession:
         
         # 파일에서 로드한 옵션이 없다면 (비어있다면) 모델의 기본값으로 채움
         async with self.options_lock:
-            if not self.whisper_options:
-                self.whisper_options = whisper_model.transcribe_options.copy()
-                logging.info(f"[{self.stream_id}] Whisper 기본 파라미터를 적용합니다.")
+            # [수정] 기본 파라미터 설정 로직
+            if not self.all_options.get("whisper_params") or not self.all_options.get("vad_params"):
+                # VAD 또는 Whisper 파라미터가 없으면 기본값으로 채움
+                self.all_options["whisper_params"] = whisper_model.transcribe_options.copy()
+                self.all_options["vad_params"] = {
+                    "threshold": 0.5,
+                    "min_speech_duration_ms": 250,
+                    "max_speech_duration_s": 30,
+                    "min_silence_duration_ms": 800, # UI 슬라이더와 연동될 값
+                    "window_size_samples": 1024,
+                    "speech_pad_ms": 200
+                }
+                logging.info(f"[{self.stream_id}] VAD/Whisper 기본 파라미터를 적용합니다.")
         
         try:
+            # [수정] 초기 설정 전송 시 all_options 전체를 보냄
             initial_settings = {
                 "type": "session_init",
                 "settings": {
-                    "silence_threshold": self.silence_threshold,
-                    "translation_engine": self.translation_engine,
-                    "whisper_params": self.whisper_options
+                    "params": self.all_options,
+                    "translation_engine": self.translation_engine
                 }
             }
             await websocket.send_json(initial_settings)
@@ -171,19 +181,36 @@ class StreamSession:
                         params_to_update = data.get('params', {})
                         # [수정] 잠금을 사용하여 안전하게 업데이트
                         async with self.options_lock:
-                            self.whisper_options.update(params_to_update)
+                            # [수정] deep update 로직
+                            if "vad_params" in params_to_update:
+                                self.all_options["vad_params"].update(params_to_update["vad_params"])
+                            if "whisper_params" in params_to_update:
+                                self.all_options["whisper_params"].update(params_to_update["whisper_params"])
                         logging.info(f"[{self.stream_id}] Whisper 파라미터 업데이트됨: {params_to_update}")
                         await self._save_options_to_file() # 변경된 내용을 파일에 저장
                         await self.controller.send_json({"type": "tuning_ack", "status": "success", "message": "파라미터가 적용 및 저장되었습니다."})
                     elif data.get('type') == 'config':
-                        # 세션의 설정 값을 클라이언트가 보낸 값으로 업데이트
-                        self.silence_threshold = data.get('silence_threshold', self.silence_threshold)
-                        self.translation_engine = data.get('translation_engine', self.translation_engine)
+                        # [수정] 'silence_threshold' 슬라이더 값을 VAD 파라미터에 반영
+                        if 'silence_threshold_ms' in data:
+                            new_silence_ms = data['silence_threshold_ms']
+                            async with self.options_lock:
+                                self.all_options["vad_params"]["min_silence_duration_ms"] = new_silence_ms
+                            logging.info(f"[{self.stream_id}] 침묵 구간 업데이트: {data['silence_threshold_ms']}ms")
+                            
+                            # [핵심 추가] 변경된 값을 클라이언트에게 다시 보내 UI를 동기화
+                            if self.controller:
+                                await self.controller.send_json({
+                                    "type": "param_update",
+                                    "params": {
+                                        "vad_params": {
+                                            "min_silence_duration_ms": new_silence_ms
+                                        }
+                                    }
+                                })
 
-                        # 번역 언어 설정은 기존 로직대로 처리하여 뷰어에게 브로드캐스팅
-                        lang_config_data = {'type': 'config', 'languages': data.get('languages', [])}
-                        
-                        logging.info(f"[{self.stream_id}] 컨트롤러 설정 변경: 언어={lang_config_data['languages']}, 침묵={self.silence_threshold}s, 엔진='{self.translation_engine}'")
+                        self.translation_engine = data.get('translation_engine', self.translation_engine)
+                        lang_config_data = {'type': 'config', 'languages': data.get('languages', [])}                        
+                        logging.info(f"[{self.stream_id}] 컨트롤러 설정 변경: 언어={lang_config_data['languages']}, 엔진='{self.translation_engine}'")
                         await self.broadcast_to_viewers_and_cache(lang_config_data)
                 elif 'bytes' in message:
                     logging.debug(f"[{self.stream_id}] 컨트롤러로부터 {len(message['bytes'])} 바이트 수신.")

@@ -8,6 +8,7 @@ import numpy as np
 import aiohttp  # [추가] Papago 비동기 요청용
 import html # [추가] HTML 엔티티 디코딩을 위한 표준 라이브러리
 from abc import ABC, abstractmethod
+import ctranslate2
 from faster_whisper import WhisperModel as FasterWhisperModel
 
 from google.cloud import translate_v2 as translate # 구글 번역
@@ -107,8 +108,27 @@ class GoogleTranslator(Translator):
 class WhisperModel:
     def __init__(self):
         self.device = "cuda" if torch.cuda.is_available() else "cpu"
-        compute_type = "float16" if self.device == "cuda" else "int8"
+        compute_type = "" # compute_type을 여기서 초기화
+
+        if self.device == "cuda":
+            # ctranslate2.get_device_count("cuda") > 0 으로 GPU 유무를 한번 더 확인
+            # get_supported_compute_types 함수로 현재 장치가 지원하는 타입을 확인
+            supported_types = ctranslate2.get_supported_compute_types("cuda")
+            if "float16" in supported_types:
+                compute_type = "float16"
+            elif "bfloat16" in supported_types: # bfloat16이 float16보다 우선순위가 낮도록 설정
+                 compute_type = "bfloat16"
+            else:
+                # float16, bfloat16 둘 다 지원 안하면 int8로 폴백
+                logging.warning("GPU가 float16/bfloat16을 지원하지 않아 int8 모드로 실행합니다.")
+                compute_type = "int8"
+        else:
+            # CPU 환경
+            compute_type = "int8"
+        
         logging.info(f"Whisper 모델 로드 중 ({MODEL_NAME}, Device: {self.device}, Compute Type: {compute_type})...")
+        
+        # 이제 에러 없이 바로 로드됩니다.
         self.model = FasterWhisperModel(MODEL_NAME, device=self.device, compute_type=compute_type)
         
         # 기본 전사 옵션 설정

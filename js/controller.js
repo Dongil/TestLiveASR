@@ -63,6 +63,9 @@ document.addEventListener('DOMContentLoaded', () => {
     const canvasCtx = waveformCanvas.getContext('2d');
     const TIMESLICE = 500;    
     const silenceThresholdSlider = document.getElementById('silence-threshold-slider');
+    silenceThresholdSlider.min ="100";
+    silenceThresholdSlider.max = "2000";
+    silenceThresholdSlider.step = "50";
     const silenceThresholdValue = document.getElementById('silence-threshold-value');
     const translationEngineSelect = document.getElementById('translation-engine-select');
     const openViewerLink = document.getElementById('open-viewer-link');
@@ -112,14 +115,15 @@ document.addEventListener('DOMContentLoaded', () => {
         }
     });
     
-    // [수정] 'change' 이벤트는 마우스를 놓았을 때 발생. 실시간 전송을 위해 'change' 사용
+    // [수정] 'change' 이벤트 핸들러를 'input'으로 변경하여 실시간 값 표시
     silenceThresholdSlider.addEventListener('input', () => {
-        const value = parseFloat(silenceThresholdSlider.value);
-        silenceThresholdValue.textContent = `${value.toFixed(1)}s`;
+        const value = parseInt(silenceThresholdSlider.value);
+        silenceThresholdValue.textContent = `${(value / 1000).toFixed(2)}s`; // 화면에는 초 단위로 표시
     });
-
+    
+    // [수정] 마우스를 놓았을 때 서버로 전송
     silenceThresholdSlider.addEventListener('change', () => {
-        updateSettingsOnServer();
+        updateSilenceThresholdOnServer();
     });
 
     translationEngineSelect.addEventListener('change', () => {
@@ -440,10 +444,19 @@ document.addEventListener('DOMContentLoaded', () => {
                 // [추가] 서버로부터 세션 초기화 메시지를 받아 UI에 적용
                 case "session_init":
                     console.log("서버로부터 초기 설정값 수신:", data.settings);
-                    if (data.settings.silence_threshold) {
-                        const initialValue = data.settings.silence_threshold;
-                        silenceThresholdSlider.value = initialValue;
-                        silenceThresholdValue.textContent = `${parseFloat(initialValue).toFixed(1)}s`;
+                    
+                    // [수정] 새로운 파라미터 구조에 맞게 UI 업데이트
+                    if (data.settings.params) {
+                        const params = data.settings.params;
+                        // textarea에 whisper와 vad 파라미터를 모두 표시
+                        tuningText.value = JSON.stringify(params, null, 2);
+
+                        // 슬라이더 값 설정
+                        if (params.vad_params && params.vad_params.min_silence_duration_ms) {
+                            const initialValue = params.vad_params.min_silence_duration_ms;
+                            silenceThresholdSlider.value = initialValue;
+                            silenceThresholdValue.textContent = `${(initialValue / 1000).toFixed(2)}s`;
+                        }
                     }
 
                     if (data.settings.translation_engine) {
@@ -452,11 +465,34 @@ document.addEventListener('DOMContentLoaded', () => {
                         // [핵심 수정] 서버에서 받은 엔진 정보로 언어 목록 업데이트
                         populateLanguageSelects(engine);
                     }
+                    break;
+                // [핵심 추가] 서버로부터 파라미터 업데이트 메시지를 받았을 때 처리
+                case "param_update":
+                    console.log("서버로부터 파라미터 업데이트 수신:", data.params);
+                    try {
+                        // 1. 현재 textarea의 JSON을 객체로 파싱
+                        let currentParams = JSON.parse(tuningText.value);
 
-                    // [추가] Whisper 파라미터를 textarea에 표시
-                    if (data.settings.whisper_params) {
-                        // JSON.stringify의 세 번째 인자(2)는 들여쓰기 칸 수를 의미
-                        tuningText.value = JSON.stringify(data.settings.whisper_params, null, 2);
+                        // 2. 서버에서 받은 변경사항을 병합 (Deep merge)
+                        //    여기서는 간단하게 vad_params만 업데이트
+                        if (data.params.vad_params) {
+                            // vad_params가 없는 경우를 대비하여 초기화
+                            if (!currentParams.vad_params) {
+                                currentParams.vad_params = {};
+                            }
+                            Object.assign(currentParams.vad_params, data.params.vad_params);
+                        }
+                        if (data.params.whisper_params) {
+                            if (!currentParams.whisper_params) {
+                                currentParams.whisper_params = {};
+                            }
+                            Object.assign(currentParams.whisper_params, data.params.whisper_params);
+                        }
+
+                        // 3. 업데이트된 객체를 다시 예쁜 JSON 문자열로 만들어 textarea에 반영
+                        tuningText.value = JSON.stringify(currentParams, null, 2);
+                    } catch (e) {
+                        console.error("JSON 파싱 또는 업데이트 중 오류:", e);
                     }
                     break;
                 case "tuning_ack":  // [추가] 튜닝 성공/실패에 대한 피드백 처리
@@ -564,11 +600,22 @@ document.addEventListener('DOMContentLoaded', () => {
             const configMessage = {
                 type: 'config',
                 languages: languages,
-                silence_threshold: silenceThreshold,
                 translation_engine: translationEngine
             };
             
             console.log("서버로 설정 전송:", configMessage);
+            socket.send(JSON.stringify(configMessage));
+        }
+    }
+
+    // [추가] 침묵 구간 슬라이더 값만 별도로 전송하는 함수
+    function updateSilenceThresholdOnServer() {
+        if (socket && socket.readyState === WebSocket.OPEN) {
+            const configMessage = {
+                type: 'config',
+                silence_threshold_ms: parseInt(silenceThresholdSlider.value) // ms 단위로 전송
+            };
+            console.log("서버로 침묵 구간 전송:", configMessage);
             socket.send(JSON.stringify(configMessage));
         }
     }
